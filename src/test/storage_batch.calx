@@ -501,6 +501,7 @@ pub fn main() {
     let calx = test_calx() else {
         check(variable("CI") == none, "CI requires calx to build storage_batch fixtures")
         println("no calx, skipping storage_batch")
+        println("ok")
         return
     }
     let wasm_lib = if has_wasm_ld() {
