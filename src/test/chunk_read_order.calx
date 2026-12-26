@@ -21,7 +21,8 @@
 /// - New registries wait for those that wait, and are told once the last is gone, also where that has
 ///   nothing for a reader.
 /// - They all go in the order asked, none before another, in a recording and where the server's compared
-///   with vanilla, and none goes before another while the readers stop for new registries.
+///   with vanilla, but for starts the server's thread waits for, and none goes before another while the
+///   readers stop for new registries.
 /// - None goes any more once the files close, as nobody waits for it then, so a slow store doesn't hold
 ///   up a stop, and none waits in a bulk pregeneration.
 /// - What a chunk read once for both comes to is what it comes to read twice, whatever's saved of it, with
@@ -68,6 +69,8 @@ struct Readers {
     asks: Receiver<Ask>
     to_asks: Sender<Ask>
     work: Receiver<Work>
+    // What they take before that.
+    ahead: Receiver<Work>
     saves: Receiver<Work>
     done: Receiver<Done>
     gen: IoGenReader
@@ -85,8 +88,11 @@ impl Readers {
 
     fn of(store: own RecordStore, dir: own String) -> Readers {
         let net = Net.new()!
-        let (state, asks, to_asks, work, saves, done, gen) = open_io_state(store, net.waker()!)
-        return Readers { net: net, asks: asks, to_asks: to_asks, work: work, saves: saves, done: done, gen: gen, state: state, dir: dir }
+        let (made, asks, to_asks, work, saves, done, gen) = open_io_state(store, net.waker()!)
+        var state = made
+        let ahead = Receiver<Work>()
+        state.ahead = some(ahead.sender())
+        return Readers { net: net, asks: asks, to_asks: to_asks, work: work, ahead: ahead, saves: saves, done: done, gen: gen, state: state, dir: dir }
     }
 
     // One whose chunks a storage provider keeps.
@@ -132,11 +138,12 @@ impl Readers {
         return self.taken()
     }
 
-    // What the readers were handed and hadn't taken.
+    // What the readers were handed and hadn't taken, in the order one reader takes it.
     fn taken(mut self) -> String {
         var out = String()
-        while let w = self.work.next() {
+        while let w = self.ahead.next() ?? self.work.next() {
             let one = match w {
+                Work.Ahead => continue,
                 Work.Proto(pos, _, _, _) => "s{pos.x}",
                 Work.Read(pos, _, _, _, none) => "r{pos.x}",
                 Work.Read(pos, _, _, _, some(_)) => "b{pos.x}",
@@ -240,13 +247,13 @@ fn goes_before_what_no_reader_has_taken() {
     let now = Receiver<Proto>()
     r.ask(Ask.ProtoNow(at(50), now.sender()))
     check(r.handed(), "r32 s17 r40 n50 r30 r31 r33 r34", "what the server's thread waits for")
-    // A worker that ends has its place among the reads.
+    // A worker that ends does what's ahead before it.
     r.ask(Ask.ChunkWait([]))
     r.whole(35)
     r.ask(Ask.Retire(1, 0))
     r.untaken()
     r.ask(Ask.ProtoNow(at(51), now.sender()))
-    check(r.handed(), "r35 other n51", "one worker ends")
+    check(r.handed(), "n51 r35 other", "one worker ends")
     r.finish()
 }
 
@@ -562,7 +569,7 @@ fn goes_in_the_order_asked() {
     r.whole(30)
     let now = Receiver<Proto>()
     r.ask(Ask.ProtoNow(at(50), now.sender()))
-    check(r.handed(), "s0 s1 s2 s3 s4 s5 s6 s7 s8 s9 s10 s11 s12 s13 s14 s15 s16 s17 r30 n50", "a recording")
+    check(r.handed(), "n50 s0 s1 s2 s3 s4 s5 s6 s7 s8 s9 s10 s11 s12 s13 s14 s15 s16 s17 r30", "a recording")
     r.finish()
 }
 

@@ -11136,6 +11136,11 @@ pub struct Network {
     // those players only (CAL-2676).
     live_unshown: List<(usize, i32, i32)> = List<(usize, i32, i32)>()
     live_fresh: List<(usize, i32)> = List<(usize, i32)>()
+    // Those of `live_unshown` that `live_show` goes through, which it hasn't come to yet (CAL-3327).
+    live_showing: Set<(usize, i32, i32)> = Set<(usize, i32, i32)>()
+    // The entity types that `live_entity_spawn_data` was called for, whose clients may not read a
+    // plain `add_entity` (CAL-3140).
+    live_spoken: Set<i32> = Set<i32>()
     // The plugin whose live instance starts and wasn't told of all that's there yet (CAL-2676).
     live_starting: u32? = none
     // The plugins' entities whose plugin said this tick what's kept with them, as something read
@@ -21249,6 +21254,8 @@ impl Network {
                     }
                 }
             }
+            // What waited for one that's disabled since waits for nobody.
+            if not self.live_unshown.is_empty() { self.live_follow() }
         }
         for d in 0..self.levels.len() { self.levels[d].settle_places() }
         if not self.live_extras.is_empty() { self.live_extras_sent() }
@@ -27531,7 +27538,7 @@ impl Network {
             self.send(mut con, ClientboundSetEquipment { entity_id: id, slots: WornSlots { slots: worn } }, State.Play)
         }
         if let (vehicle, riders) = riding {
-            self.send(mut con, ClientboundSetPassengers { vehicle: vehicle, passengers: riders.copy() }, State.Play)
+            if not self.live_unsent(con, vehicle) { self.send(mut con, ClientboundSetPassengers { vehicle: vehicle, passengers: riders.copy() }, State.Play) }
         }
         self.send(mut con, ClientboundBundleDelimiter {}, State.Play)
     }
@@ -29389,6 +29396,7 @@ impl Network {
         self.levels[d].loot = self.loot_of()
         self.lend_loot(d)
         self.levels[d].world_seed = self.world.seed
+        self.levels[d].own_seed = self.seed_of(d)
         self.levels[d].sequence_keys = self.world.sequence_keys
         self.levels[d].block_drops = self.world.block_drops
         self.levels[d].tnt_explodes = self.world.explosions.tnt_explodes
@@ -43481,7 +43489,8 @@ impl Network {
             world_seed = dim.gen!.seed
             let tickets = self.load_dynamic_saved(mut dim)
             level.load_tickets(tickets)
-            level.world_seed = world_seed
+            level.world_seed = self.world.seed
+            level.own_seed = world_seed
             level.features = if self.level_data != none { self.world_features() } else { VANILLA_FEATURES }
             level.experimental_redstone = level.features & REDSTONE_EXPERIMENTS != 0
             level.shared_items = self.server_items()
@@ -51991,13 +52000,30 @@ impl Network {
         let shared = self.world.recipes.copy() else return 0
         var w = Writer.new()
         var count: usize = 0
+        // Many at once, as `recipe give` has them, look their listeners up by recipe.
+        let many = recipes.len() > 8
+        var index: UnlockIndex? = none
         for i in recipes {
             if not con.player.recipe_book.learn(shared.value, i) {
                 continue
             }
             count += shared.value.displays(i)
             shared.value.write_entries(i, true, true, mut w)
-            self.recipe_unlocked(mut con, shared.value.all[i].id.to_string())
+            let id = shared.value.all[i].id.to_string()
+            if not many {
+                self.recipe_unlocked(mut con, id)
+                continue
+            }
+            // An award's function can revoke an advancement or reload them all.
+            let version = con.player.advancements.listen_version()
+            let current = if let x = index { x.version == version and x.reloads == self.advancement_reloads } else { false }
+            if not current {
+                index = some(UnlockIndex.of(con.player.advancements, self.advancement_reloads))
+            }
+            if let x = index {
+                let matched = self.indexed_recipe_listeners(con, id, x)
+                self.award_all(mut con, matched)
+            }
         }
         if count > 0 {
             let problem = w.problem()
@@ -52014,6 +52040,33 @@ impl Network {
     fn recipe_unlocked(mut self, con: mut Connection, id: String) {
         let matched = self.recipe_listeners(con, id)
         self.award_all(mut con, matched)
+    }
+
+    // `recipe_listeners` by `index`. Where several hold it's asked instead, for their order.
+    fn indexed_recipe_listeners(mut self, con: Connection, id: String, index: UnlockIndex) -> List<Listener> {
+        var held = List<(Listener, Tag)>()
+        if let named = index.by_recipe.find(id) {
+            for (key, conditions) in named {
+                if con.player.advancements.still_listening("minecraft:recipe_unlocked", key) {
+                    held.push((key.copy(), conditions.copy()))
+                }
+            }
+        }
+        for (key, conditions) in index.others {
+            if con.player.advancements.still_listening("minecraft:recipe_unlocked", key) and held_in_set(field_of(conditions, "recipes"), id, self.world.functions.recipe_tags, self.world.recipes.copy()) {
+                held.push((key.copy(), conditions.copy()))
+            }
+        }
+        if held.len() > 1 {
+            return self.recipe_listeners(con, id)
+        }
+        var matched = List<Listener>()
+        for (key, conditions) in held {
+            if self.player_holds(con, conditions) {
+                matched.push(key.copy())
+            }
+        }
+        return matched
     }
 
     fn recipe_listeners(mut self, con: Connection, id: String) -> List<Listener> {
@@ -58683,7 +58736,8 @@ impl Network {
         for e in effects {
             self.send(mut con, effect_packet(vehicle, e, false), State.Play)
         }
-        self.send(mut con, ClientboundSetPassengers { vehicle: vehicle, passengers: riders }, State.Play)
+        // A live call's new entity comes with what rides it, once the call ends (CAL-3327).
+        if not self.live_unsent(con, vehicle) { self.send(mut con, ClientboundSetPassengers { vehicle: vehicle, passengers: riders }, State.Play) }
         return true
     }
 
@@ -58775,7 +58829,7 @@ impl Network {
                 self.send(mut con, ClientboundRemoveMobEffect { entity_id: off.vehicle, effect: eid }, State.Play)
             }
         }
-        self.send(mut con, ClientboundSetPassengers { vehicle: off.vehicle, passengers: off.left_riding.copy() }, State.Play)
+        if not self.live_unsent(con, off.vehicle) { self.send(mut con, ClientboundSetPassengers { vehicle: off.vehicle, passengers: off.left_riding.copy() }, State.Play) }
     }
 
     // `ServerPlayer.teleport`'s `removeVehicle` (CAL-492): the player in the level `d` off what
@@ -90803,7 +90857,7 @@ impl Network {
             self.send(mut con, ClientboundSetPassengers { vehicle: b.id, passengers: riders }, State.Play)
         }
         if let vehicle = b.vehicle {
-            self.send(mut con, ClientboundSetPassengers { vehicle: vehicle, passengers: b.riding_with.copy() }, State.Play)
+            if not self.live_unsent(con, vehicle) { self.send(mut con, ClientboundSetPassengers { vehicle: vehicle, passengers: b.riding_with.copy() }, State.Play) }
         }
         // Then what holds its leash, where it's leashed (CAL-179).
         if let holder = b.leashed_to {
@@ -99289,6 +99343,10 @@ impl Network {
     // `updatePlayer` of a custom entity's tracker: a client sees its own type or its template.
     fn custom_seen(mut self, tr: mut Tracker, c: CustomEntity, con: mut Connection) {
         let custom = self.reads_entity_type(con, c.kind)
+        // One who has it already keeps it.
+        if custom and self.live_custom == none and not tr.seen_set.contains(con.player.entity_id) and self.live_untold(c) {
+            return
+        }
         if self.comes_to_see_if(mut tr, c.body, mut con, custom or c.facts.template != none) {
             // Not while a live call runs, which may go on to say what they get with it, nor before
             // its live instance is told of it, one a command summoned too, and asked for that where
@@ -108459,6 +108517,11 @@ impl Network {
             var consumed = false
             if not self.demo_over(mut con) {
                 let answer = self.live_answers_use(mut con, LIVE_CALL_USE_BLOCK, hand, face, x, y, z, (at_x, at_y, at_z))
+                if answer != 1 and self.live_sent_off(con, d, some((x, y, z))) {
+                    self.send_inventory(mut con)
+                    if con.player.dim == d { self.resync_use_on(mut con, d, face, x, y, z) }
+                    return true
+                }
                 if answer == 1 {
                     consumed = true
                 } else {
@@ -108871,6 +108934,10 @@ impl Network {
         }
         if let owner = self.item_plugin(before) {
             if self.live_use_block(mut con, LIVE_CALL_ITEM_USE_ON, hand, face, x, y, z, (at_x, at_y, at_z), some(owner)) { return true }
+            if self.live_sent_off(con, d, some((x, y, z))) {
+                self.send_inventory(mut con)
+                return false
+            }
         }
         let stack = still_held(con, hand, before) else return false
         placement.held = some(stack.copy())
@@ -115303,6 +115370,10 @@ impl Network {
                 if con.player.dim == d { self.dig_over(mut con, f, x, y, z) }
                 return
             }
+            if self.live_sent_off(con, d, some((x, y, z))) {
+                if con.player.dim == d { self.dig_over(mut con, f, x, y, z) }
+                return
+            }
             if con.player.abilities.instabuild {
                 self.destroy_and_ack(mut con, x, y, z)
                 return
@@ -119217,6 +119288,7 @@ impl Network {
             return true
         }
         if self.has_live() and self.entity_interact_in_reach(con, d, id) and self.live_use(mut con, LIVE_CALL_ATTACK_ENTITY, 0, some(id)) { return true }
+        if self.live_sent_off(con, d, none) { return true }
         let es = self.take_entities(d)
         if let part = es.list.dragon_part(id) {
             // An ender dragon's part, `getEntityOrPart` (D608), through which it's hurt, made once
@@ -125782,6 +125854,10 @@ impl Network {
             }
         }
         if self.has_live() and self.entity_interact_in_reach(con, d, p.entity_id) and self.live_use(mut con, LIVE_CALL_USE_ENTITY, hand, some(p.entity_id)) { return true }
+        if self.live_sent_off(con, d, none) or (self.has_live() and not self.entity_interact_in_reach(con, d, p.entity_id)) {
+            self.send_inventory(mut con)
+            return true
+        }
         var es = self.take_entities(d)
         var mob = es.list.lend_mob(p.entity_id) else {
             if let knot = es.list.lend_knot(p.entity_id) {
@@ -166755,7 +166831,7 @@ impl Network {
                     for e in effects {
                         self.send(mut con, ClientboundRemoveMobEffect { entity_id: off.vehicle, effect: e.id }, State.Play)
                     }
-                    self.send(mut con, ClientboundSetPassengers { vehicle: off.vehicle, passengers: off.left_riding.copy() }, State.Play)
+                    if not self.live_unsent(con, off.vehicle) { self.send(mut con, ClientboundSetPassengers { vehicle: off.vehicle, passengers: off.left_riding.copy() }, State.Play) }
                     let (px, py, pz) = (con.player.x, con.player.y, con.player.z)
                     self.teleport_by(mut con, px, py, pz, 0.0f32, 0.0f32, 8 | 16 | 32 | 64 | 128 | 256)
                 }
@@ -172933,6 +173009,37 @@ fn entity_properties(predicate: Tag) -> Tag {
     m.insert(String("entity"), Tag.Str(String("this")))
     m.insert(String("predicate"), predicate.copy())
     return Tag.Compound(m)
+}
+
+// A player's `recipe_unlocked` listeners by the one recipe each names, and `others`, of a list or
+// a tag, so that giving every recipe doesn't read every listener's conditions for each.
+struct UnlockIndex {
+    version: u64
+    reloads: u64
+    by_recipe: Map<String, List<(Listener, Tag)>> = Map<String, List<(Listener, Tag)>>()
+    others: List<(Listener, Tag)> = List<(Listener, Tag)>()
+}
+
+impl UnlockIndex {
+    fn of(advancements: PlayerAdvancements, reloads: u64) -> UnlockIndex {
+        var out = UnlockIndex { version: advancements.listen_version(), reloads: reloads }
+        for (key, conditions) in advancements.listening(String("minecraft:recipe_unlocked")) {
+            if let Tag.Str(s) = field_of(conditions, "recipes") {
+                if not s.starts_with("#") {
+                    // One that isn't an ID holds no recipe, as `held_in_set` has it.
+                    let ok(name) = Identifier.read_codec(s) else continue
+                    let id = name.to_string()
+                    if not out.by_recipe.contains(id) {
+                        out.by_recipe.insert(id.copy(), List<(Listener, Tag)>())
+                    }
+                    out.by_recipe[id].push((key.copy(), conditions.copy()))
+                    continue
+                }
+            }
+            out.others.push((key.copy(), conditions.copy()))
+        }
+        return out
+    }
 }
 
 // Whether `set`, a `HolderSet` of a registry's entries as its codec writes it, an ID, a list of
@@ -183848,6 +183955,15 @@ impl Network {
         return self.live_answers(mut con, call, input, only)
     }
 
+    // Whether a live call that left what the player of `con` did in the level `d` to the server took
+    // them from where they did it, to the block at `at` where there's one, so it isn't done (CAL-3166).
+    fn live_sent_off(self, con: Connection, d: usize, at: (i32, i32, i32)?) -> bool {
+        if not self.has_live() { return false }
+        if con.player.dim != d or not player_alive(con) { return true }
+        let (x, y, z) = at else return false
+        return not in_reach(con.player.attributes, con.player.entity_data.number(POSE_ID), con.player.scale, con.player.x, con.player.y, con.player.z, x, y, z)
+    }
+
     // Whether a live instance handled the player of `con`'s use of what their hand `hand` holds
     // in the air, or their use or attack of the entity `id`.
     fn live_use(mut self, con: mut Connection, call: u32, hand: i32, id: i32?) -> bool {
@@ -185820,6 +185936,13 @@ impl Network {
             self.items = some(items)
             return STATUS_STALE_HANDLE
         }
+        if not player_alive(con) and not self.world.keep_inventory and con.player.mode != GameType.Spectator {
+            // What they carried is dropped by now, so this is as well (CAL-3166).
+            self.items = some(items)
+            self.drop_item(mut con, whole, false, true)
+            self.put_conn(p, con)
+            return if drop { STATUS_OK } else { self.live_put_stack(none, mut out) }
+        }
         let who = clicker(con)
         let left = add_item(mut con.player.inventory, whole, items, who)
         self.items = some(items)
@@ -187403,6 +187526,7 @@ impl Network {
         if channel.is_empty() { return self.live_touched(d, id, LiveTouch.Spawn(none)) }
         if let err(_) = Identifier.parse(channel.copy()) { return STATUS_BAD_ARGUMENT }
         if payload.len() > LIVE_PAYLOAD_MAX { return STATUS_BAD_ARGUMENT }
+        if let (kind, _) = self.entities[d]!.value!.list.live_spawn(id) { self.live_spoken.insert(kind) }
         if when_seen and not payload.is_empty() { self.live_fresh.push((d, id)) }
         return self.live_touched(d, id, LiveTouch.Spawn(some(CustomSpawn { channel: channel.copy(), payload: Shared(payload.copy()), when_seen: when_seen })))
     }
@@ -187688,6 +187812,24 @@ impl Network {
         return self.live_starting == some(plugin) or (not self.live_on.contains(plugin) and self.live_plugins().contains(plugin))
     }
 
+    // Whether what clients with the mod of the entity `c` need to read it can't be asked for: its
+    // plugin gave its type's clients a packet of its own, and is off now. A client may disconnect at
+    // the plain `add_entity`, so it's sent nothing (CAL-3140). What the plugin said for good still
+    // goes. Not known of a plugin that's disabled before it gave any since the server started.
+    fn live_untold(self, c: CustomEntity) -> bool {
+        if not self.live_spoken.contains(c.kind) or self.custom_plugin(c.kind) == none { return false }
+        if self.live_has(c.kind) or self.live_waits(c.kind) { return false }
+        return if let s = c.spawn { s.when_seen } else { true }
+    }
+
+    // Whether the client of `con` waits for the entity `id` of its level, so what's said of it comes
+    // with it.
+    fn live_unsent(self, con: Connection, id: i32) -> bool {
+        if self.live_unshown.is_empty() and self.live_showing.is_empty() { return false }
+        let one = (con.player.dim, id, con.player.entity_id)
+        return self.live_unshown.contains(one) or self.live_showing.contains(one)
+    }
+
     // Has the players who came to see plugins' entities since get them, each plugin that asked for it
     // called for what they get. Whether any did: one whose player or level is taken out waits, as one
     // whose plugin's live instance isn't up yet does.
@@ -187698,6 +187840,7 @@ impl Network {
         let fresh = self.live_fresh.copy()
         self.live_fresh.clear()
         var any = false
+        for u in due { self.live_showing.insert(u) }
         for i in 0..due.len() {
             let (d, id, pid) = due[i]
             if due[..i].contains(due[i]) { continue }
@@ -187719,6 +187862,7 @@ impl Network {
             }
             any = true
             if self.entities[d]!.value!.list.is_item(id) {
+                self.live_showing.remove(due[i])
                 self.live_pair_item(d, id, pid)
                 continue
             }
@@ -187735,13 +187879,20 @@ impl Network {
                             put_u64_le(mut input, plugin_player(self.connections[slot]!.value!))
                             if let answer = self.live_call(plugin, CALL_KIND_LIVE, u64(LIVE_CALL_ENTITY_SEEN), input) {
                                 if not answer.is_empty() { given = some(answer) }
+                            } else if self.live_waits(kind) {
+                                // It failed, so the next instance is asked.
+                                self.live_unshown.push(due[i])
+                                continue
                             }
                         }
                     }
                 }
             }
+            // Only now, as `entity_seen` may have someone ride it too.
+            self.live_showing.remove(due[i])
             self.live_pair(d, id, pid, knows, given)
         }
+        self.live_showing.clear()
         // What was given for these players only isn't kept.
         for (d, id) in fresh {
             let held = mut self.entities[d] else continue
@@ -187806,11 +187957,17 @@ impl Network {
         if self.entities[d] == none { return }
         var es = self.take_entities_keep_compact(d)
         let lent = es.list.lend_custom(id)
-        let kept = es.trackers.remove(id)
+        var kept = es.trackers.remove(id)
         self.put_entities(d, es)
-        if let tr = kept {
+        if let tr = mut kept {
             if let c = lent {
-                if tr.seen_set.contains(pid) {
+                if knows and given == none and self.live_untold(c) {
+                    // Off since they came to see it.
+                    if tr.seen_set.contains(pid) {
+                        tr.remove_viewer(pid, false)
+                        self.seen_gen += 1
+                    }
+                } else if tr.seen_set.contains(pid) {
                     if let held = self.take_conn(slot) {
                         var con = held
                         self.pair_custom_as(mut con, tr, c, knows, given)
